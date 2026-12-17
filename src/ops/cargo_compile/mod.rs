@@ -536,8 +536,7 @@ pub fn create_bcx<'a, 'gctx>(
     // CompileKind::Host, removing `artifact_target_for_features` and merging any dependencies
     // shared with build and artifact dependencies.
     //
-    // NOTE: after this point, all units and the unit graph must be immutable.
-    let (root_units, scrape_units, unit_graph) = rebuild_unit_graph_shared(
+    let (mut root_units, scrape_units, mut unit_graph) = rebuild_unit_graph_shared(
         interner,
         unit_graph,
         &root_units,
@@ -546,6 +545,12 @@ pub fn create_bcx<'a, 'gctx>(
         build_config.compile_time_deps_only,
     );
 
+    if build_config.dependencies_only {
+        let selected = to_builds.iter().map(|pkg| pkg.package_id()).collect();
+        skip_selected_packages(interner, &selected, &mut root_units, &mut unit_graph)?;
+    }
+
+    // Build indexes only after the unit graph is final.
     let units: Vec<_> = unit_graph.keys().sorted().collect();
     let unit_to_index: HashMap<_, _> = units
         .iter()
@@ -622,7 +627,10 @@ pub fn create_bcx<'a, 'gctx>(
 
     // Validate target src path for each root unit
     let mut error_count: usize = 0;
-    for unit in &root_units {
+    for unit in root_units
+        .iter()
+        .filter(|_| !build_config.dependencies_only)
+    {
         if let Some(target_src_path) = unit.target.src_path().path() {
             validate_target_path_as_source_file(
                 gctx,
@@ -700,6 +708,73 @@ where `<compatible-ver>` is the latest version supporting rustc {rustc_version}"
     )?;
 
     Ok(bcx)
+}
+
+fn skip_selected_packages(
+    interner: &UnitInterner,
+    selected: &HashSet<PackageId>,
+    roots: &mut [Unit],
+    graph: &mut UnitGraph,
+) -> CargoResult<()> {
+    let is_selected = |unit: &Unit| selected.contains(&unit.pkg.package_id());
+    let blocked_edge = graph
+        .iter()
+        .filter(|(unit, _)| !is_selected(unit))
+        .flat_map(|(unit, deps)| deps.iter().map(move |dep| (unit, &dep.unit)))
+        .filter(|(_, dep)| is_selected(dep))
+        .map(|(unit, dep)| (unit.pkg.package_id(), dep.pkg.package_id()))
+        .min();
+    if let Some((dependency, selected)) = blocked_edge {
+        anyhow::bail!(
+            "dependency `{}` requires selected package `{}` with `--dependencies-only`",
+            dependency.name(),
+            selected.name()
+        );
+    }
+
+    // Keep selected units as traversal-only nodes, including their build scripts.
+    // Promoting dependencies to roots would change their compiler environment and
+    // output handling. Keep their canonical units and edges intact for reuse.
+    let skipped: HashMap<_, _> = graph
+        .keys()
+        .filter(|unit| is_selected(unit))
+        .map(|unit| {
+            let traversal_only = interner.intern(
+                &unit.pkg,
+                &unit.target,
+                unit.profile.clone(),
+                unit.kind,
+                unit.mode,
+                unit.features.clone(),
+                unit.rustflags.clone(),
+                unit.rustdocflags.clone(),
+                unit.links_overrides.clone(),
+                unit.is_std,
+                unit.dep_hash,
+                unit.artifact,
+                unit.artifact_target_for_features,
+                true,
+            );
+            (unit.clone(), traversal_only)
+        })
+        .collect();
+    for root in roots {
+        if let Some(unit) = skipped.get(root) {
+            *root = unit.clone();
+        }
+    }
+    for (unit, traversal_only) in &skipped {
+        let mut deps = graph
+            .remove(unit)
+            .expect("selected unit is in the unit graph");
+        for dep in &mut deps {
+            if let Some(unit) = skipped.get(&dep.unit) {
+                dep.unit = unit.clone();
+            }
+        }
+        graph.insert(traversal_only.clone(), deps);
+    }
+    Ok(())
 }
 
 // Checks if a target path exists and is a source file, not a directory

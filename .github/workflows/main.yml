@@ -253,7 +253,14 @@ jobs:
       run: gdb --version
       if: runner.os == 'Windows' && matrix.target_env == 'gnu'
     - name: Configure extra test environment
-      run: echo CARGO_CONTAINER_TESTS=1 >> $GITHUB_ENV
+      run: |
+        echo "CARGO_CONTAINER_TESTS=1" >> "$GITHUB_ENV"
+        # Keep OpenSSH's fixture sockets within the Unix socket path limit.
+        target_dir="$RUNNER_TEMP/cargo"
+        mkdir -p "$target_dir"
+        # The fetch smoke test still expects the binary under target/debug.
+        ln -sT "$target_dir" target
+        printf 'CARGO_TARGET_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
       if: matrix.os == 'ubuntu-latest'
     - run: cargo test -p cargo
     # The testsuite generates a huge amount of data, and fetch-smoke-test was

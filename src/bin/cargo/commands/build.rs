@@ -38,6 +38,14 @@ pub fn cli() -> Command {
         .arg_unit_graph()
         .arg_timings()
         .arg_compile_time_deps()
+        .arg(
+            flag(
+                "dependencies-only",
+                "Build only the selected packages' dependencies",
+            )
+            .hide(true)
+            .conflicts_with("compile-time-deps"),
+        )
         .arg_manifest_path()
         .arg_ignore_rust_version()
         .after_help(color_print::cstr!(
@@ -46,9 +54,16 @@ pub fn cli() -> Command {
 }
 
 pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
+    let dependencies_only = args.flag("dependencies-only");
+    if dependencies_only {
+        gctx.cli_unstable()
+            .fail_if_stable_opt("--dependencies-only", 2644)?;
+    }
+
     let ws = args.workspace(gctx)?;
     let mut compile_opts =
         args.compile_options(gctx, UserIntent::Build, Some(&ws), ProfileChecking::Custom)?;
+    compile_opts.build_config.dependencies_only = dependencies_only;
 
     if let Some(artifact_dir) = args.value_of_path("artifact-dir", gctx) {
         // If the user specifies `--artifact-dir`, use that

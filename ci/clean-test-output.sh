@@ -4,5 +4,5 @@
 set -euo pipefail
 
 df -h
-rm -rf target/tmp
+rm -rf -- "${CARGO_TARGET_DIR:-target}/tmp"
 df -h
