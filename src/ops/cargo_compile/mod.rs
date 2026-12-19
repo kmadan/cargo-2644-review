@@ -475,6 +475,43 @@ pub fn create_bcx<'a, 'gctx>(
         // Should be fine as the loop iterate is independent of target selection
         selected_dep_kinds = curr_selected_dep_kinds;
 
+        if build_config.dependencies_only {
+            for unit in &targeted_root_units {
+                let pkg = &unit.pkg;
+                if pkg.has_custom_build()
+                    || pkg
+                        .manifest()
+                        .original_toml()
+                        .and_then(|manifest| manifest.package())
+                        .is_none_or(|package| package.build.is_some())
+                {
+                    continue;
+                }
+
+                // Build dependencies compile for the host, with optional activation
+                // based on the same feature context as the selected root.
+                let features_for = FeaturesFor::from_for_host(unit.target.proc_macro());
+                let has_active_build_dependency = pkg.dependencies().iter().any(|dep| {
+                    dep.is_build()
+                        && target_data.dep_platform_activated(dep, CompileKind::Host)
+                        && (!dep.is_optional()
+                            || resolved_features.is_dep_activated(
+                                pkg.package_id(),
+                                features_for,
+                                dep.name_in_toml(),
+                            ))
+                });
+                if has_active_build_dependency {
+                    anyhow::bail!(
+                        "package `{}` declares build dependencies but has no `build.rs`\n\
+                         Copy `build.rs` into the cache layer or create a placeholder with `fn main() {{}}`.\n\
+                         If the package has no build script, set `build = false` in its manifest.",
+                        pkg.name()
+                    );
+                }
+            }
+        }
+
         if let Some(args) = target_rustc_crate_types {
             override_rustc_crate_types(&mut targeted_root_units, args, interner)?;
         }
@@ -537,6 +574,11 @@ pub fn create_bcx<'a, 'gctx>(
     // shared with build and artifact dependencies.
     //
     // NOTE: after this point, all units and the unit graph must be immutable.
+    let skipped_packages = if build_config.dependencies_only {
+        to_builds.iter().map(|pkg| pkg.package_id()).collect()
+    } else {
+        HashSet::default()
+    };
     let (root_units, scrape_units, unit_graph) = rebuild_unit_graph_shared(
         interner,
         unit_graph,
@@ -544,7 +586,28 @@ pub fn create_bcx<'a, 'gctx>(
         &scrape_units,
         host_kind_requested.then_some(explicit_host_kind),
         build_config.compile_time_deps_only,
+        &skipped_packages,
     );
+
+    if build_config.dependencies_only {
+        let conflict = unit_graph
+            .iter()
+            .filter(|(unit, _)| !unit.skip_non_compile_time_dep)
+            .flat_map(|(unit, deps)| {
+                deps.iter()
+                    .filter(|dep| dep.unit.skip_non_compile_time_dep)
+                    .map(|dep| (unit.pkg.package_id(), dep.unit.pkg.package_id()))
+            })
+            .min();
+        if let Some((dependent, selected)) = conflict {
+            anyhow::bail!(
+                "cannot prepare `{}` without compiling selected package `{}`\n\
+                 Use `-p` to select the packages whose targets should be skipped.",
+                dependent.name(),
+                selected.name()
+            );
+        }
+    }
 
     let units: Vec<_> = unit_graph.keys().sorted().collect();
     let unit_to_index: HashMap<_, _> = units
@@ -842,6 +905,7 @@ fn rebuild_unit_graph_shared(
     scrape_units: &[Unit],
     to_host: Option<CompileKind>,
     compile_time_deps_only: bool,
+    skipped_packages: &HashSet<PackageId>,
 ) -> (Vec<Unit>, Vec<Unit>, UnitGraph) {
     let mut result = UnitGraph::default();
 
@@ -866,6 +930,7 @@ fn rebuild_unit_graph_shared(
                 false,
                 to_host,
                 compile_time_deps_only,
+                skipped_packages,
             )
         })
         .collect();
@@ -895,13 +960,14 @@ fn traverse_and_share(
     unit_is_for_host: bool,
     to_host: Option<CompileKind>,
     compile_time_deps_only: bool,
+    skipped_packages: &HashSet<PackageId>,
 ) -> Unit {
     if let Some(new_unit) = memo.get(unit) {
         // Already computed, no need to recompute.
         return new_unit.clone();
     }
     let mut dep_hash = StableHasher::new();
-    let skip_non_compile_time_deps = compile_time_deps_only
+    let skip_for_compile_time_deps = compile_time_deps_only
         && (!unit.target.is_compile_time_dependency() ||
         // Root unit is not a dependency unless other units are dependant
         // to it.
@@ -922,7 +988,8 @@ fn traverse_and_share(
                 // If we should compile the current unit, we should also compile
                 // its dependencies. And if not, we should compile compile time
                 // dependencies only.
-                skip_non_compile_time_deps,
+                skip_for_compile_time_deps,
+                skipped_packages,
             );
             new_dep_unit.hash(&mut dep_hash);
             UnitDep {
@@ -1018,7 +1085,7 @@ fn traverse_and_share(
         // Since `dep_hash` is now filled in, there's no need to specify the artifact target
         // for target-dependent feature resolution
         None,
-        skip_non_compile_time_deps,
+        skip_for_compile_time_deps || skipped_packages.contains(&unit.pkg.package_id()),
     );
     if !unit_is_root || !compile_time_deps_only {
         assert!(memo.insert(unit.clone(), new_unit.clone()).is_none());

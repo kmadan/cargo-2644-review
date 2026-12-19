@@ -98,6 +98,7 @@ Each new feature described below should explain how to use it.
     * [open-namespaces](#open-namespaces) --- Allow multiple packages to participate in the same API namespace
     * [panic-immediate-abort](#panic-immediate-abort) --- Passes `-Cpanic=immediate-abort` to the compiler.
     * [compile-time-deps](#compile-time-deps) --- Perma-unstable feature for rust-analyzer
+    * [dependencies-only](#dependencies-only) --- Prepares compiled dependencies for a later build.
     * [fine-grain-locking](#fine-grain-locking) --- Use fine grain locking instead of locking the entire build cache
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
@@ -2021,6 +2022,45 @@ Example:
 cargo +nightly build --compile-time-deps -Z unstable-options
 cargo +nightly check --compile-time-deps --all-targets -Z unstable-options
 ```
+
+## dependencies-only
+
+* Tracking Issue: [#2644](https://github.com/rust-lang/cargo/issues/2644)
+
+`cargo +nightly build -Z unstable-options --dependencies-only` compiles the
+dependencies needed by the selected packages. It skips the selected packages'
+own targets, including their build scripts. A later normal build can reuse the
+compiled dependencies when the build settings and inputs still match.
+
+For a binary package with an implicit `build.rs`, a Dockerfile can prepare the
+dependencies in a layer before copying the application sources:
+
+```dockerfile
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
+    && printf 'fn main() {}\n' > build.rs
+RUN cargo +nightly build --locked --release -Z unstable-options --dependencies-only
+COPY src ./src
+COPY build.rs ./
+RUN cargo +nightly build --locked --release
+```
+
+The image needs a nightly toolchain for both build steps. Copy any required
+workspace manifests, Cargo configuration, and local dependency sources before
+preparing the cache. Provide placeholders at the paths Cargo uses to discover
+the selected targets. If a package relies on automatic build script discovery
+and has build dependencies enabled for the host and selected features, the
+cache layer also needs its `build.rs` or a placeholder at that path.
+For a package that intentionally has no build script, set
+`build = false` in its manifest.
+
+Keep the same toolchain, profile, target, feature selection and build
+directories when reusing the cache. Cargo uses its usual freshness checks to
+rebuild dependencies after their inputs change. This option cannot be combined
+with `--unit-graph` or `--compile-time-deps`. If a required dependency itself
+needs an artifact from one of the selected packages, use `-p` to narrow the
+selection to packages whose targets can be skipped.
 
 ## `rustc-unicode`
 * Tracking Issue: [rust#148607](https://github.com/rust-lang/rust/issues/148607)

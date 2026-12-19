@@ -1,4 +1,5 @@
 use cargo::ops;
+use cargo::workspace::features::channel;
 
 use crate::command_prelude::*;
 
@@ -35,6 +36,12 @@ pub fn cli() -> Command {
         .arg_target_tuple("Build for the target tuple")
         .arg_target_dir()
         .arg_artifact_dir()
+        .arg(
+            flag("dependencies-only", "Compile only dependencies (unstable)")
+                .hide(!matches!(channel().as_str(), "nightly" | "dev"))
+                .help_heading(heading::COMPILATION_OPTIONS)
+                .conflicts_with_all(["unit-graph", "compile-time-deps"]),
+        )
         .arg_unit_graph()
         .arg_timings()
         .arg_compile_time_deps()
@@ -46,9 +53,16 @@ pub fn cli() -> Command {
 }
 
 pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
+    let dependencies_only = args.flag("dependencies-only");
+    if dependencies_only {
+        gctx.cli_unstable()
+            .fail_if_stable_opt("--dependencies-only", 2644)?;
+    }
+
     let ws = args.workspace(gctx)?;
     let mut compile_opts =
         args.compile_options(gctx, UserIntent::Build, Some(&ws), ProfileChecking::Custom)?;
+    compile_opts.build_config.dependencies_only = dependencies_only;
 
     if let Some(artifact_dir) = args.value_of_path("artifact-dir", gctx) {
         // If the user specifies `--artifact-dir`, use that

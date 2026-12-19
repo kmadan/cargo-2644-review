@@ -133,11 +133,10 @@ pub struct UnitInner {
     /// [`FeaturesFor::ArtifactDep`]: crate::resolver::features::FeaturesFor::ArtifactDep
     pub artifact_target_for_features: Option<CompileTarget>,
 
-    /// Skip compiling this unit because `--compile-time-deps` flag is set and
-    /// this is not a compile time dependency.
+    /// Skip compiling this unit in a selective build.
     ///
-    /// Since dependencies of this unit might be compile time dependencies, we
-    /// set this field instead of completely dropping out this unit from unit graph.
+    /// Keep the unit in the graph so the scheduler can visit its dependencies
+    /// for `--compile-time-deps` or `--dependencies-only`.
     pub skip_non_compile_time_dep: bool,
 }
 

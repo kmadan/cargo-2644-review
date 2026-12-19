@@ -52,6 +52,8 @@ pub struct BuildConfig {
     pub sbom: bool,
     /// Build compile time dependencies only, e.g., build scripts and proc macros
     pub compile_time_deps_only: bool,
+    /// Prepare dependencies while skipping selected packages' own targets.
+    pub dependencies_only: bool,
 }
 
 fn default_parallelism() -> CargoResult<u32> {
@@ -132,6 +134,7 @@ impl BuildConfig {
             timing_report: false,
             sbom,
             compile_time_deps_only: false,
+            dependencies_only: false,
         })
     }
 

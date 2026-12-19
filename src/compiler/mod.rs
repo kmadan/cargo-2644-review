@@ -227,9 +227,7 @@ fn compile<'gctx>(
         FingerprintMethod::Mtime => {}
     }
 
-    // If we are in `--compile-time-deps` and the given unit is not a compile time
-    // dependency, skip compiling the unit and jumps to dependencies, which still
-    // have chances to be compile time dependencies
+    // Selective builds still visit dependencies of units they skip.
     if !unit.skip_non_compile_time_dep {
         // Build up the work to be done to compile this unit, enqueuing it once
         // we've got everything constructed.

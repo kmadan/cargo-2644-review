@@ -7091,3 +7091,598 @@ fn should_not_overwrite_hardlinked_files() {
     assert_backup_unmodified(rmeta);
     assert_backup_unmodified(dep_info);
 }
+
+fn dependency_cache_project() -> ProjectBuilder {
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                cache-dep.path = "dep"
+
+                [features]
+                extra = ["cache-dep/extra"]
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", cache_dep::value()); }",
+        )
+        .file(
+            "dep/Cargo.toml",
+            r#"
+                [package]
+                name = "cache-dep"
+                version = "0.1.0"
+                edition = "2024"
+
+                [features]
+                extra = []
+            "#,
+        )
+        .file("dep/src/lib.rs", "pub fn value() -> u32 { 1 }")
+}
+
+fn prepare_dependencies(p: &cargo_test_support::Project) -> Execs {
+    dependency_cache_build(p, "build -Zunstable-options --dependencies-only -v")
+}
+
+fn dependency_cache_build(p: &cargo_test_support::Project, args: &str) -> Execs {
+    let mut command = p.cargo(args);
+    command.masquerade_as_nightly_cargo(&["dependencies-only"]);
+    command
+}
+
+#[cargo_test]
+fn dependencies_only_prepares_transitive_dependencies() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                cache-dep.path = "dep"
+                cache-macro.path = "macro"
+
+                [build-dependencies]
+                cache-build.path = "build-dep"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .file("build.rs", "fn main() {}")
+        .file(
+            "dep/Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\ncache-leaf.path = \"../leaf\"\n",
+                basic_manifest("cache-dep", "0.1.0")
+            ),
+        )
+        .file("dep/src/lib.rs", "")
+        .file("leaf/Cargo.toml", &basic_manifest("cache-leaf", "0.1.0"))
+        .file("leaf/src/lib.rs", "")
+        .file(
+            "macro/Cargo.toml",
+            &format!(
+                "{}\n[lib]\nproc-macro = true\n",
+                basic_manifest("cache-macro", "0.1.0")
+            ),
+        )
+        .file("macro/src/lib.rs", "")
+        .file(
+            "build-dep/Cargo.toml",
+            &basic_manifest("cache-build", "0.1.0"),
+        )
+        .file("build-dep/src/lib.rs", "")
+        .build();
+
+    prepare_dependencies(&p)
+        .with_stderr_contains("[COMPILING] cache-leaf v0.1.0 [..]")
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .with_stderr_contains("[COMPILING] cache-macro v0.1.0 [..]")
+        .with_stderr_contains("[COMPILING] cache-build v0.1.0 [..]")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_skips_selected_package_targets() {
+    let p = dependency_cache_project()
+        .file(
+            "src/main.rs",
+            "compile_error!(\"selected binary was compiled\");",
+        )
+        .file(
+            "src/lib.rs",
+            "compile_error!(\"selected library was compiled\");",
+        )
+        .file(
+            "build.rs",
+            "compile_error!(\"selected build script was compiled\");",
+        )
+        .file(
+            "macro/Cargo.toml",
+            &format!(
+                "{}\n[lib]\nproc-macro = true\n",
+                basic_manifest("cache-macro", "0.1.0")
+            ),
+        )
+        .file(
+            "macro/src/lib.rs",
+            "compile_error!(\"selected macro was compiled\");",
+        )
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["macro"]
+
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                cache-dep.path = "dep"
+            "#,
+        )
+        .build();
+
+    prepare_dependencies(&p)
+        .args(&["-p", "cache-root", "-p", "cache-macro"])
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .with_stderr_does_not_contain("[COMPILING] cache-root [..]")
+        .with_stderr_does_not_contain("[COMPILING] cache-macro [..]")
+        .run();
+    assert!(!p.bin("cache-root").exists());
+}
+
+#[cargo_test]
+fn dependencies_only_reuses_dependencies_in_normal_build() {
+    let p = dependency_cache_project().build();
+    prepare_dependencies(&p)
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .run();
+    dependency_cache_build(&p, "build -v")
+        .with_stderr_contains("[FRESH] cache-dep v0.1.0 [..]")
+        .with_stderr_contains("[COMPILING] cache-root v0.1.0 [..]")
+        .run();
+    p.process(&p.bin("cache-root"))
+        .with_stdout_data("1\n")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_requires_nightly() {
+    let p = dependency_cache_project().build();
+    p.cargo("build --dependencies-only")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] the `--dependencies-only` flag is unstable, and only available on the nightly channel [..]")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_rebuilds_for_a_changed_profile() {
+    let p = dependency_cache_project().build();
+    prepare_dependencies(&p)
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .run();
+    dependency_cache_build(&p, "build --release -v")
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .with_stderr_contains("[FINISHED] `release` profile [..]")
+        .run();
+}
+
+fn docker_dependency_cache_project() -> ProjectBuilder {
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                cache-dep.path = "dep"
+
+                [build-dependencies]
+                cache-build.path = "build-dep"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .file("dep/Cargo.toml", &basic_manifest("cache-dep", "0.1.0"))
+        .file("dep/src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .file(
+            "build-dep/Cargo.toml",
+            &basic_manifest("cache-build", "0.1.0"),
+        )
+        .file("build-dep/src/lib.rs", "pub fn value() -> u32 { 42 }")
+}
+
+#[cargo_test]
+fn dependencies_only_docker_cache_reuses_prepared_dependencies() {
+    let p = docker_dependency_cache_project()
+        .file("build.rs", "fn main() {}")
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    prepare_dependencies(&p)
+        .arg("--locked")
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .with_stderr_contains("[COMPILING] cache-build v0.1.0 [..]")
+        .with_stderr_does_not_contain("[COMPILING] cache-root [..]")
+        .run();
+    assert!(!p.bin("cache-root").exists());
+
+    p.change_file(
+        "build.rs",
+        "fn main() { assert_eq!(cache_build::value(), 42); }",
+    );
+    p.change_file(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", cache_dep::value()); }",
+    );
+    dependency_cache_build(&p, "build --locked -v")
+        .with_stderr_contains("[FRESH] cache-dep v0.1.0 [..]")
+        .with_stderr_contains("[FRESH] cache-build v0.1.0 [..]")
+        .with_stderr_contains("[COMPILING] cache-root v0.1.0 [..]")
+        .run();
+    p.process(&p.bin("cache-root"))
+        .with_stdout_data("42\n")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_docker_cache_requires_discovered_build_script() {
+    let p = docker_dependency_cache_project().build();
+    p.cargo("generate-lockfile").run();
+
+    prepare_dependencies(&p)
+        .arg("--locked")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] package `cache-root` declares build dependencies but has no `build.rs`",
+        )
+        .with_stderr_contains(
+            "Copy `build.rs` into the cache layer or create a placeholder with `fn main() {}`.",
+        )
+        .run();
+
+    let manifest = fs::read_to_string(p.root().join("Cargo.toml")).unwrap();
+    p.change_file(
+        "Cargo.toml",
+        &manifest.replace("[package]", "[package]\nbuild = false"),
+    );
+    prepare_dependencies(&p)
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .with_stderr_does_not_contain("[COMPILING] cache-build [..]")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_allows_an_inactive_host_build_dependency() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [target.'cfg(any())'.build-dependencies]
+                cache-build = { path = "build-dep" }
+            "#,
+        )
+        .file("src/lib.rs", r#"compile_error!("root compiled");"#)
+        .file(
+            "build-dep/Cargo.toml",
+            &basic_manifest("cache-build", "0.1.0"),
+        )
+        .file(
+            "build-dep/src/lib.rs",
+            r#"compile_error!("inactive dependency compiled");"#,
+        )
+        .build();
+
+    prepare_dependencies(&p)
+        .with_stderr_does_not_contain("[COMPILING]")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_checks_selected_optional_build_dependencies() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [build-dependencies]
+                cache-build = { path = "build-dep", optional = true }
+            "#,
+        )
+        .file("src/lib.rs", r#"compile_error!("root compiled");"#)
+        .file(
+            "build-dep/Cargo.toml",
+            &basic_manifest("cache-build", "0.1.0"),
+        )
+        .file(
+            "build-dep/src/lib.rs",
+            r#"compile_error!("disabled dependency compiled");"#,
+        )
+        .build();
+
+    prepare_dependencies(&p)
+        .with_stderr_does_not_contain("[COMPILING]")
+        .run();
+
+    prepare_dependencies(&p)
+        .arg("--features=cache-build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] package `cache-root` declares build dependencies but has no `build.rs`",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_rebuilds_for_changed_features() {
+    let p = dependency_cache_project().build();
+    prepare_dependencies(&p).run();
+    dependency_cache_build(&p, "build --features extra -v")
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_rebuilds_for_changed_dep_input() {
+    let p = dependency_cache_project()
+        .file("dep/value", "1")
+        .file(
+            "dep/build.rs",
+            r#"
+            fn main() {
+                println!("cargo::rerun-if-changed=value");
+                println!("cargo::rustc-env=CACHE_VALUE={}", std::fs::read_to_string("value").unwrap());
+            }
+            "#,
+        )
+        .file("dep/src/lib.rs", "pub fn value() -> u32 { env!(\"CACHE_VALUE\").parse().unwrap() }")
+        .build();
+    prepare_dependencies(&p).run();
+
+    sleep_ms(1000);
+    p.change_file("dep/value", "2");
+    dependency_cache_build(&p, "build -v")
+        .with_stderr_contains("[DIRTY] cache-dep v0.1.0 [..]")
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .run();
+    p.process(&p.bin("cache-root"))
+        .with_stdout_data("2\n")
+        .run();
+}
+
+fn dependency_cache_rustc_wrapper() -> PathBuf {
+    let wrapper = project()
+        .at("cache-rustc-wrapper")
+        .file("Cargo.toml", &basic_manifest("cache-rustc-wrapper", "0.1.0"))
+        .file(
+            "src/main.rs",
+            r#"
+            fn main() {
+                let mut args = std::env::args_os().skip(1);
+                let rustc = args.next().unwrap();
+                let args: Vec<_> = args.collect();
+                let status = std::process::Command::new(rustc).args(&args).status().unwrap();
+                if status.success() && args.windows(2).any(|pair| pair[0] == "--crate-name" && pair[1] == "cache_dep") {
+                    if let Some(source) = std::env::var_os("CARGO_TEST_CACHE_SOURCE") {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        std::fs::write(source, "pub fn value() -> u32 { 2 }").unwrap();
+                    }
+                    if std::env::var_os("CARGO_TEST_CACHE_INTERRUPT").is_some() {
+                        eprintln!("interrupted the dependency job before Cargo recorded completion");
+                        std::process::exit(75);
+                    }
+                }
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            "#,
+        )
+        .build();
+    wrapper.cargo("build").run();
+    wrapper.bin("cache-rustc-wrapper")
+}
+
+#[cargo_test]
+fn dependencies_only_rebuilds_for_an_input_changed_during_compile() {
+    let p = dependency_cache_project().build();
+    let wrapper = dependency_cache_rustc_wrapper();
+    let source = p.root().join("dep/src/lib.rs");
+    prepare_dependencies(&p)
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("CARGO_TEST_CACHE_SOURCE", &source)
+        .run();
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "pub fn value() -> u32 { 2 }"
+    );
+
+    dependency_cache_build(&p, "build -v")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .with_stderr_contains(
+            "[DIRTY] cache-dep v0.1.0 [..] the file `dep/src/lib.rs` has changed [..]",
+        )
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .run();
+    p.process(&p.bin("cache-root"))
+        .with_stdout_data("2\n")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_reports_dependency_compile_failure() {
+    let p = dependency_cache_project()
+        .file(
+            "dep/src/lib.rs",
+            "compile_error!(\"dependency deliberately failed\");",
+        )
+        .build();
+    prepare_dependencies(&p)
+        .with_status(101)
+        .with_stderr_contains("[ERROR] dependency deliberately failed")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_succeeds_when_no_dependencies_are_needed() {
+    let p = project()
+        .file("src/main.rs", "compile_error!(\"root must be skipped\");")
+        .build();
+    prepare_dependencies(&p).run();
+    assert!(!p.bin("foo").exists());
+}
+
+#[cargo_test]
+fn dependencies_only_concurrent_builds_reuse_prepared_dependencies() {
+    let p = dependency_cache_project().build();
+    prepare_dependencies(&p)
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .run();
+    let children: Vec<_> = (0..3)
+        .map(|_| {
+            dependency_cache_build(&p, "build -v")
+                .build_command()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut root_compilations = 0;
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("Fresh cache-dep v0.1.0"), "{stderr}");
+        assert!(!stderr.contains("Compiling cache-dep"), "{stderr}");
+        root_compilations += stderr.matches("Compiling cache-root").count();
+    }
+    assert_eq!(root_compilations, 1);
+}
+
+#[cargo_test]
+fn dependencies_only_rebuilds_after_interrupted_preparation() {
+    let p = dependency_cache_project().build();
+    let wrapper = dependency_cache_rustc_wrapper();
+    prepare_dependencies(&p)
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("CARGO_TEST_CACHE_INTERRUPT", "1")
+        .with_status(101)
+        .with_stderr_contains("interrupted the dependency job before Cargo recorded completion")
+        .run();
+
+    dependency_cache_build(&p, "build -v")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .run();
+    p.process(&p.bin("cache-root"))
+        .with_stdout_data("1\n")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_skips_disabled_optional_dependencies() {
+    let p = dependency_cache_project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                cache-dep.path = "dep"
+                disabled = { path = "disabled", optional = true }
+            "#,
+        )
+        .file("disabled/Cargo.toml", &basic_manifest("disabled", "0.1.0"))
+        .file(
+            "disabled/src/lib.rs",
+            "compile_error!(\"disabled dependency was compiled\");",
+        )
+        .build();
+    prepare_dependencies(&p)
+        .with_stderr_contains("[COMPILING] cache-dep v0.1.0 [..]")
+        .with_stderr_does_not_contain("[COMPILING] disabled [..]")
+        .run();
+}
+
+#[cargo_test]
+fn dependencies_only_rejects_incompatible_flags() {
+    let p = dependency_cache_project().build();
+    for flag in ["--unit-graph", "--compile-time-deps"] {
+        prepare_dependencies(&p)
+            .arg(flag)
+            .with_status(1)
+            .with_stdout_data("")
+            .with_stderr_contains(format!(
+                "[ERROR] the argument '--dependencies-only' cannot be used with '{flag}'"
+            ))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn dependencies_only_rejects_a_dependency_of_a_dependency_on_a_selected_package() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["selected"]
+                exclude = ["middle"]
+
+                [package]
+                name = "cache-root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                cache-middle.path = "middle"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "middle/Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\ncache-selected.path = \"../selected\"\n",
+                basic_manifest("cache-middle", "0.1.0")
+            ),
+        )
+        .file("middle/src/lib.rs", "")
+        .file(
+            "selected/Cargo.toml",
+            &basic_manifest("cache-selected", "0.1.0"),
+        )
+        .file("selected/src/lib.rs", "")
+        .build();
+
+    prepare_dependencies(&p)
+        .args(&["-p", "cache-root", "-p", "cache-selected"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] cannot prepare `cache-middle` without compiling selected package `cache-selected`")
+        .run();
+}
